@@ -4,18 +4,25 @@ import re
 import base64
 import uuid
 import traceback
+import math
+import hashlib
+import unicodedata
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
+from dotenv import load_dotenv
+from google import genai as genai_embeddings
+
 from flask import Flask, request, jsonify, render_template
 from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import text
+from sqlalchemy import text, func
 from werkzeug.utils import secure_filename
 
 import google.generativeai as genai
 from google.generativeai.types import HarmCategory, HarmBlockThreshold
 
 APP_ROOT = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(APP_ROOT, ".env"))
 UPLOAD_FOLDER = os.path.join(APP_ROOT, "uploads_tmp")
 ALLOWED_EXTENSIONS = {"pdf"}
 MAX_CONTENT_LENGTH = 15 * 1024 * 1024
@@ -32,11 +39,17 @@ app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
 db = SQLAlchemy(app)
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-GEMINI_MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-flash-lite-latest")
+GEMINI_API_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
+GEMINI_MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
+GEMINI_EMBEDDING_MODEL = os.environ.get("GEMINI_EMBEDDING_MODEL", "gemini-embedding-2").strip()
 
+# O SDK legado continua sendo usado temporariamente para a extração de PDFs
+# e geração de texto já existentes. O SDK novo é usado para embeddings reais.
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
+    embedding_client = genai_embeddings.Client(api_key=GEMINI_API_KEY)
+else:
+    embedding_client = None
 
 class Pessoa(db.Model):
     __tablename__ = "PESSOAS"
@@ -89,6 +102,17 @@ class ParcelaContas(db.Model):
     valor_parcela = db.Column(db.Float, nullable=False)
     status = db.Column(db.String(20), default="ATIVO", nullable=False)
     movimento = db.relationship("MovimentoContas", back_populates="parcelas")
+
+
+class RAGEmbedding(db.Model):
+    """Vetor persistido de cada movimento financeiro para recuperação semântica."""
+    __tablename__ = "RAG_EMBEDDINGS"
+    id = db.Column(db.Integer, primary_key=True)
+    movimento_id = db.Column(db.Integer, db.ForeignKey("MOVIMENTOCONTAS.id"), unique=True, nullable=False)
+    conteudo = db.Column(db.Text, nullable=False)
+    hash_conteudo = db.Column(db.String(64), nullable=False)
+    vetor_json = db.Column(db.Text, nullable=False)
+    atualizado_em = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
 with app.app_context():
     db.create_all()
@@ -754,6 +778,363 @@ def reativar_pessoa(pessoa_id):
     pessoa.status = "ATIVO"
     db.session.commit()
     return jsonify({"sucesso": True, "mensagem": "Registro reativado com sucesso."})
+
+def recuperar_contexto_simples(pergunta: str) -> str:
+    """RAG Simples: busca por palavras-chave no banco (SQL LIKE)"""
+    termos = [t.strip() for t in pergunta.lower().split() if len(t.strip()) > 2]
+    if not termos:
+        return "Nenhum termo relevante encontrado na pergunta."
+
+    contexto = []
+
+    # Busca em Movimentos
+    query_mov = MovimentoContas.query.filter(MovimentoContas.status == "ATIVO")
+    for termo in termos:
+        query_mov = query_mov.filter(
+            db.or_(
+                MovimentoContas.descricao.ilike(f"%{termo}%"),
+                MovimentoContas.numero_nota.ilike(f"%{termo}%")
+            )
+        )
+    movimentos = query_mov.limit(15).all()
+    if movimentos:
+        contexto.append("=== MOVIMENTOS ENCONTRADOS ===")
+        for m in movimentos:
+            pessoa = m.fornecedor or m.faturado
+            nome_pessoa = pessoa.razao_social if pessoa else "N/A"
+            contexto.append(
+                f"- ID {m.id} | Tipo: {m.tipo} | Valor: R$ {m.valor_total:.2f} | "
+                f"Pessoa: {nome_pessoa} | Nota: {m.numero_nota or '-'} | "
+                f"Descrição: {m.descricao or '-'}"
+            )
+
+    # Busca em Pessoas
+    query_pes = Pessoa.query.filter(Pessoa.status == "ATIVO")
+    for termo in termos:
+        query_pes = query_pes.filter(
+            db.or_(
+                Pessoa.razao_social.ilike(f"%{termo}%"),
+                Pessoa.documento.ilike(f"%{termo}%")
+            )
+        )
+    pessoas = query_pes.limit(10).all()
+    if pessoas:
+        contexto.append("\n=== PESSOAS ENCONTRADAS ===")
+        for p in pessoas:
+            contexto.append(f"- {p.razao_social} | Documento: {p.documento or '-'} | Tipo: {p.tipo}")
+
+    # Busca em Classificações
+    query_clas = Classificacao.query.filter(Classificacao.status == "ATIVO")
+    for termo in termos:
+        query_clas = query_clas.filter(
+            db.or_(
+                Classificacao.descricao.ilike(f"%{termo}%"),
+                Classificacao.subcategoria.ilike(f"%{termo}%")
+            )
+        )
+    classificacoes = query_clas.limit(10).all()
+    if classificacoes:
+        contexto.append("\n=== CLASSIFICAÇÕES ENCONTRADAS ===")
+        for c in classificacoes:
+            contexto.append(f"- {c.descricao} / {c.subcategoria or '-'} | Tipo: {c.tipo}")
+
+    if not contexto:
+        # Se não achar nada específico, traz um resumo geral
+        total_mov = MovimentoContas.query.filter_by(status="ATIVO").count()
+        total_pes = Pessoa.query.filter_by(status="ATIVO").count()
+        contexto.append(f"Nenhum registro específico encontrado. Resumo do banco: {total_mov} movimentos ativos e {total_pes} pessoas ativas.")
+
+    return "\n".join(contexto)
+
+
+def texto_movimento_para_embedding(m: MovimentoContas) -> str:
+    pessoa = m.fornecedor or m.faturado
+    nome_pessoa = pessoa.razao_social if pessoa else "Não informado"
+    if m.classificacoes:
+        classificacoes = ", ".join(c.descricao + (f" - {c.subcategoria}" if c.subcategoria else "") for c in m.classificacoes)
+    elif m.classificacao:
+        classificacoes = m.classificacao.descricao
+    else:
+        classificacoes = "Não classificado"
+    return (
+        f"Movimento financeiro {m.id}. Tipo: {m.tipo}. Valor: R$ {float(m.valor_total or 0):.2f}. "
+        f"Fornecedor ou pessoa relacionada: {nome_pessoa}. Classificação: {classificacoes}. "
+        f"Número da nota: {m.numero_nota or 'não informado'}. Data de emissão: {m.data_emissao or 'não informada'}. "
+        f"Descrição: {m.descricao or 'sem descrição'}. Status: {m.status}."
+    )
+
+
+def gerar_embedding(texto: str, consulta: bool = False) -> list[float]:
+    """Gera vetor numérico usando o modelo oficial de embeddings da Gemini."""
+    if embedding_client is None:
+        raise RuntimeError("GEMINI_API_KEY não configurada no servidor.")
+    if consulta:
+        entrada = "Find financial database records relevant to this question: " + texto
+    else:
+        entrada = "Represent this financial database record for semantic retrieval: " + texto
+    resultado = embedding_client.models.embed_content(
+        model=GEMINI_EMBEDDING_MODEL,
+        contents=entrada
+    )
+    if not resultado.embeddings or not resultado.embeddings[0].values:
+        raise RuntimeError("A API Gemini não retornou um vetor de embedding.")
+    return [float(v) for v in resultado.embeddings[0].values]
+
+
+def sincronizar_indice_embeddings() -> int:
+    """Cria/atualiza os vetores persistidos quando os movimentos mudarem."""
+    movimentos = MovimentoContas.query.filter_by(status="ATIVO").all()
+    ids_ativos = {m.id for m in movimentos}
+    registros_existentes = {e.movimento_id: e for e in RAGEmbedding.query.all()}
+    atualizados = 0
+
+    for movimento in movimentos:
+        conteudo = texto_movimento_para_embedding(movimento)
+        hash_atual = hashlib.sha256(conteudo.encode("utf-8")).hexdigest()
+        registro = registros_existentes.get(movimento.id)
+        if registro and registro.hash_conteudo == hash_atual:
+            continue
+
+        vetor = gerar_embedding(conteudo, consulta=False)
+        if registro:
+            registro.conteudo = conteudo
+            registro.hash_conteudo = hash_atual
+            registro.vetor_json = json.dumps(vetor)
+            registro.atualizado_em = datetime.utcnow()
+        else:
+            db.session.add(RAGEmbedding(
+                movimento_id=movimento.id,
+                conteudo=conteudo,
+                hash_conteudo=hash_atual,
+                vetor_json=json.dumps(vetor)
+            ))
+        atualizados += 1
+
+    # Remove vetores de movimentos apagados ou inativados.
+    for movimento_id, registro in registros_existentes.items():
+        if movimento_id not in ids_ativos:
+            db.session.delete(registro)
+
+    db.session.commit()
+    return atualizados
+
+
+def similaridade_cosseno(vetor_a: list[float], vetor_b: list[float]) -> float:
+    if not vetor_a or not vetor_b or len(vetor_a) != len(vetor_b):
+        return 0.0
+    produto = sum(a * b for a, b in zip(vetor_a, vetor_b))
+    norma_a = math.sqrt(sum(a * a for a in vetor_a))
+    norma_b = math.sqrt(sum(b * b for b in vetor_b))
+    if norma_a == 0 or norma_b == 0:
+        return 0.0
+    return produto / (norma_a * norma_b)
+
+
+def recuperar_contexto_embeddings(pergunta: str, limite: int = 8) -> str:
+    """RAG semântico real: embedding da pergunta + similaridade de cosseno."""
+    sincronizar_indice_embeddings()
+    registros = RAGEmbedding.query.all()
+    if not registros:
+        return "Não existem movimentos financeiros ativos para pesquisar semanticamente."
+
+    vetor_pergunta = gerar_embedding(pergunta, consulta=True)
+    resultados = []
+    for registro in registros:
+        vetor_documento = json.loads(registro.vetor_json)
+        score = similaridade_cosseno(vetor_pergunta, vetor_documento)
+        resultados.append((score, registro))
+
+    resultados.sort(key=lambda item: item[0], reverse=True)
+    selecionados = resultados[:limite]
+    linhas = ["=== REGISTROS RECUPERADOS POR SIMILARIDADE SEMÂNTICA ==="]
+    for score, registro in selecionados:
+        linhas.append(f"Similaridade: {score:.4f} | {registro.conteudo}")
+    return "\n".join(linhas)
+
+
+def normalizar_texto_busca(texto: str) -> str:
+    texto = unicodedata.normalize("NFKD", texto or "")
+    return "".join(c for c in texto if not unicodedata.combining(c)).lower()
+
+
+MESES = {
+    "janeiro": 1, "fevereiro": 2, "marco": 3, "abril": 4,
+    "maio": 5, "junho": 6, "julho": 7, "agosto": 8,
+    "setembro": 9, "outubro": 10, "novembro": 11, "dezembro": 12
+}
+
+
+def converter_data_movimento(valor: str):
+    if not valor:
+        return None
+    for formato in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(valor.strip(), formato).date()
+        except (ValueError, TypeError):
+            pass
+    return None
+
+
+def contexto_maiores_despesas(pergunta: str) -> str:
+    """Calcula no banco as cinco maiores despesas do mês solicitado ou mais recente."""
+    pergunta_normalizada = normalizar_texto_busca(pergunta)
+    termos_indicativos = ("despesa", "despesas", "gasto", "gastos", "pagamento", "pagamentos")
+    if not any(t in pergunta_normalizada for t in termos_indicativos):
+        return ""
+    if not any(t in pergunta_normalizada for t in ("maior", "maiores", "alta", "altas", "top", "elevada", "elevadas")):
+        return ""
+
+    movimentos = MovimentoContas.query.filter_by(tipo="APAGAR", status="ATIVO").all()
+    com_data = [(m, converter_data_movimento(m.data_emissao)) for m in movimentos]
+    com_data = [(m, d) for m, d in com_data if d is not None]
+    if not com_data:
+        return "=== MAIORES DESPESAS ===\nNão há despesas ativas com data de emissão válida no banco de dados."
+
+    mes = None
+    ano = None
+    for nome_mes, numero_mes in MESES.items():
+        if re.search(rf"\b{nome_mes}\b", pergunta_normalizada):
+            mes = numero_mes
+            break
+    formato_mes_ano = re.search(r"\b(0?[1-9]|1[0-2])[/.-](20\d{2})\b", pergunta_normalizada)
+    if formato_mes_ano:
+        mes = int(formato_mes_ano.group(1))
+        ano = int(formato_mes_ano.group(2))
+    else:
+        encontrado_ano = re.search(r"\b(20\d{2})\b", pergunta_normalizada)
+        if encontrado_ano:
+            ano = int(encontrado_ano.group(1))
+
+    if mes is None and ano is None:
+        data_referencia = max(data for _, data in com_data)
+        mes, ano = data_referencia.month, data_referencia.year
+        criterio = "mês mais recente disponível no banco"
+    elif mes is not None and ano is None:
+        anos_disponiveis = [data.year for _, data in com_data if data.month == mes]
+        if not anos_disponiveis:
+            return f"=== MAIORES DESPESAS ===\nNão há despesas registradas para o mês {mes:02d}."
+        ano = max(anos_disponiveis)
+        criterio = f"{mes:02d}/{ano} (ano mais recente disponível para esse mês)"
+    elif mes is None and ano is not None:
+        datas_ano = [data for _, data in com_data if data.year == ano]
+        if not datas_ano:
+            return f"=== MAIORES DESPESAS ===\nNão há despesas registradas em {ano}."
+        mes = max(datas_ano).month
+        criterio = f"mês mais recente de {ano}"
+    else:
+        criterio = f"{mes:02d}/{ano}"
+
+    filtrados = [(m, d) for m, d in com_data if d.month == mes and d.year == ano]
+    if not filtrados:
+        return f"=== MAIORES DESPESAS ===\nNão foram encontradas despesas para {criterio}."
+
+    filtrados.sort(key=lambda item: float(item[0].valor_total or 0), reverse=True)
+    total_mes = sum(float(m.valor_total or 0) for m, _ in filtrados)
+    linhas = [
+        f"=== CÁLCULO DAS MAIORES DESPESAS ({criterio}) ===",
+        f"Quantidade de despesas encontradas: {len(filtrados)}",
+        f"Total das despesas no período: R$ {total_mes:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
+        "Cinco maiores lançamentos:"
+    ]
+    for posicao, (m, data) in enumerate(filtrados[:5], start=1):
+        pessoa = m.fornecedor or m.faturado
+        nome = pessoa.razao_social if pessoa else "Não informado"
+        classificacoes = ", ".join(c.descricao for c in m.classificacoes) if m.classificacoes else (m.classificacao.descricao if m.classificacao else "Não classificada")
+        valor = f"R$ {float(m.valor_total or 0):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        linhas.append(
+            f"{posicao}. Movimento #{m.id} | {valor} | Data: {data.strftime('%d/%m/%Y')} | "
+            f"Fornecedor: {nome} | Classificação: {classificacoes} | Nota: {m.numero_nota or '-'} | "
+            f"Descrição: {m.descricao or '-'}"
+        )
+    return "\n".join(linhas)
+
+
+@app.route("/api/rag", methods=["POST"])
+def consulta_rag():
+    dados = request.get_json(silent=True) or {}
+    pergunta = (dados.get("pergunta") or "").strip()
+    tipo = (dados.get("tipo") or "simples").lower()
+    if tipo not in {"simples", "embeddings"}:
+        return jsonify({"sucesso": False, "erro": "Tipo de consulta RAG inválido."}), 400
+
+    if not pergunta:
+        return jsonify({"sucesso": False, "erro": "A pergunta é obrigatória."}), 400
+
+    movimento_ativo = MovimentoContas.query.filter_by(status="ATIVO").first()
+    if movimento_ativo is None:
+        if tipo == "embeddings":
+            return jsonify({
+                "sucesso": True,
+                "tipo": tipo,
+                "resposta": "Não há lançamentos financeiros ativos para pesquisar. Cadastre ou importe movimentos e tente novamente."
+            }), 200
+        if Pessoa.query.filter_by(status="ATIVO").first() is None:
+            return jsonify({
+                "sucesso": True,
+                "tipo": tipo,
+                "resposta": "O banco ainda não possui lançamentos financeiros ou pessoas ativas para consulta. Cadastre ou importe dados e tente novamente."
+            }), 200
+
+    if not GEMINI_API_KEY:
+        return jsonify({"sucesso": False, "erro": "GEMINI_API_KEY não configurada no servidor."}), 500
+
+    try:
+        if tipo == "embeddings":
+            contexto = recuperar_contexto_embeddings(pergunta)
+            titulo_tipo = "RAG com Embeddings (vetores e similaridade de cosseno)"
+        else:
+            contexto = recuperar_contexto_simples(pergunta)
+            titulo_tipo = "RAG Simples (busca por palavras-chave)"
+
+        # Perguntas quantitativas são respondidas com cálculo determinístico no banco.
+        contexto_analitico = contexto_maiores_despesas(pergunta)
+        if contexto_analitico:
+            contexto += "\n\n" + contexto_analitico
+
+        prompt = f"""
+Você é um assistente financeiro inteligente do sistema Projeto Financeiro.
+Responda a pergunta do usuário de forma clara, objetiva e elaborada, usando APENAS os dados do contexto abaixo.
+Se os dados forem insuficientes, diga isso com transparência.
+Use valores em reais (R$) formatados e seja específico.
+
+Tipo de busca utilizada: {titulo_tipo}
+
+=== CONTEXTO DO BANCO DE DADOS ===
+{contexto}
+
+=== PERGUNTA DO USUÁRIO ===
+{pergunta}
+
+Resposta elaborada:
+"""
+
+        model = genai.GenerativeModel(GEMINI_MODEL_NAME)
+        resposta = model.generate_content(
+            prompt,
+            safety_settings={
+                HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
+                HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
+                HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
+                HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
+            }
+        )
+
+        texto_resposta = resposta.text.strip() if resposta.text else "Não foi possível gerar uma resposta."
+
+        return jsonify({
+            "sucesso": True,
+            "tipo": tipo,
+            "resposta": texto_resposta
+        })
+
+    except Exception as e:
+        db.session.rollback()
+        traceback.print_exc()
+        mensagem, status = traduzir_erro_gemini(e)
+        return jsonify({
+            "sucesso": False,
+            "erro": mensagem if status != 500 else "Não foi possível processar a consulta RAG. Confira o terminal do servidor."
+        }), status
 
 if __name__ == "__main__":
     app.run(debug=True, host="127.0.0.1", port=5000)
