@@ -1,0 +1,24 @@
+ALTERAÇÕES DO RAG - PROJETO ADMINISTRATIVO-FINANCEIRO
+
+1) Faça uma cópia de segurança do seu app.py e financeiro.db.
+2) Substitua o app.py pelo app.py deste pacote.
+3) Substitua o requirements.txt pelo deste pacote.
+4) Crie/ajuste o arquivo .env na raiz (mesma pasta de app.py):
+   GEMINI_API_KEY=sua_chave
+   GEMINI_MODEL=gemini-3.8-flash
+   GEMINI_EMBEDDING_MODEL=gemini-embedding-2
+   Não coloque aspas e não compartilhe a chave.
+5) No terminal, com o ambiente virtual ativado:
+   pip install -r requirements.txt
+6) Pare e inicie novamente o Flask.
+7) Na primeira consulta RAG com Embeddings, o sistema gera e salva os vetores dos movimentos ativos.
+   As próximas consultas reutilizam os vetores; somente registros novos ou alterados são reindexados.
+8) A tabela RAG_EMBEDDINGS é criada automaticamente pelo db.create_all(), sem apagar as tabelas existentes.
+
+IMPORTANTE:
+- O RAG Simples permanece baseado em palavras-chave.
+- O RAG com Embeddings agora gera vetores com gemini-embedding-2 e calcula similaridade de cosseno.
+- Perguntas sobre maiores despesas recebem cálculo feito no banco, não estimativa do LLM.
+- Se o usuário não informar mês/ano, o cálculo usa o mês mais recente que possui despesas com data válida.
+- O código mantém temporariamente google-generativeai para a extração PDF e geração de texto já existentes; google-genai é usado para embeddings.
+- Faça o primeiro teste com cópia do banco, e confira os logs do terminal em caso de erro.
